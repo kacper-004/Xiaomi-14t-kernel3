@@ -1,56 +1,59 @@
-name: Build kernel 6.1.182 (Xiaomi 14T / aristotle)
+name: Build kernel 6.1.182 (Xiaomi 14T / degas)
 
 on:
   workflow_dispatch:
     inputs:
       kernel_repo:
-        description: "URL repo ze zrodlami kernela (Xiaomi / wlasny fork)"
+        description: "Kernel source repository URL"
         required: true
+        default: "https://github.com/MiCode/Xiaomi_Kernel_OpenSource"
         type: string
       kernel_branch:
-        description: "Branch / tag"
+        description: "Branch or tag (Xiaomi 14T = bsp-degas-u-oss)"
         required: true
+        default: "bsp-degas-u-oss"
         type: string
       defconfig:
-        description: "Defconfig (np. aristotle_defconfig, sprawdz w arch/arm64/configs)"
+        description: "Defconfig name (VERIFY in arch/arm64/configs, MTK may use a generic defconfig + device fragments)"
         required: true
-        default: "aristotle_defconfig"
+        default: "degas_defconfig"
         type: string
       expected_version:
-        description: "Wymagana wersja kernela (build padnie, jesli sie nie zgadza)"
+        description: "Required kernel version. The build stops if the sources do not match exactly"
         required: true
         default: "6.1.182"
         type: string
       clang_url:
-        description: "URL archiwum tar.gz z clangiem (zgodnym z android14-6.1, np. clang-r487747c)"
+        description: "URL of a clang toolchain tar.gz (must match the branch's build.config; VERIFY this link)"
         required: true
+        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r487747c.tar.gz"
         type: string
       enable_sukisu:
-        description: "Dodaj SukiSU Ultra"
+        description: "Add SukiSU Ultra (recommended OFF for the first build, enable once a clean kernel boots)"
         type: boolean
-        default: true
+        default: false
       sukisu_ref:
-        description: "Branch skryptu setup SukiSU"
+        description: "SukiSU Ultra setup script branch"
         default: "main"
         type: string
       enable_susfs:
-        description: "Zaaplikuj patche SUSFS (wymaga SukiSU)"
+        description: "Apply SUSFS patches (requires SukiSU; may produce conflicts on 6.1.x)"
         type: boolean
         default: false
       susfs_branch:
-        description: "Branch susfs4ksu"
+        description: "susfs4ksu branch"
         default: "gki-android14-6.1"
         type: string
       tuning_profile:
-        description: "Profil tuningu: none = czysty defconfig, safe = tylko zmiany bez wplywu na ABI/moduly, aggressive = LTO/HZ/wylaczanie debugu (ryzyko crashy)"
+        description: "none = stock defconfig (recommended first), safe = ABI-neutral tweaks only, aggressive = LTO/HZ/debug off (crash risk)"
         type: choice
         options:
-          - safe
           - none
+          - safe
           - aggressive
-        default: safe
+        default: none
       localversion:
-        description: "Sufiks wersji (CONFIG_LOCALVERSION)"
+        description: "Kernel version suffix (CONFIG_LOCALVERSION)"
         default: "-custom"
         type: string
 
@@ -65,12 +68,12 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Zwolnij miejsce na dysku
+      - name: Free up disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
-      - name: Zaleznosci
+      - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -78,36 +81,38 @@ jobs:
             cpio rsync lz4 zstd xz-utils python3 git curl zip unzip ccache \
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi dwarves lld
 
-      - name: Pobierz zrodla kernela
+      - name: Fetch kernel sources
         run: |
           git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
             "${{ inputs.kernel_repo }}" kernel
 
-      - name: Pobierz toolchain (clang)
+      - name: Verify kernel version (before any heavy work)
+        working-directory: kernel
+        run: |
+          VER="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v"."p"."s}' Makefile)"
+          echo "Source version: $VER"
+          echo "Available degas-related configs:"
+          ls arch/arm64/configs | grep -i degas || echo "(none found - check the defconfig input)"
+          if [ "$VER" != "${{ inputs.expected_version }}" ]; then
+            echo "::error::Sources are $VER but ${{ inputs.expected_version }} is required. Merge the upstream stable tags (v6.1.x) or port the platform first."
+            exit 1
+          fi
+
+      - name: Fetch toolchain (clang)
         run: |
           mkdir -p clang
           curl -fL "${{ inputs.clang_url }}" | tar -xz -C clang
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
           clang/bin/clang --version | head -n1
 
-      - name: Sprawdz wersje zrodel
-        working-directory: kernel
-        run: |
-          VER=$(make -s kernelversion)
-          echo "Wersja zrodel: $VER"
-          if [ "$VER" != "${{ inputs.expected_version }}" ]; then
-            echo "::error::Zrodla maja wersje $VER, a oczekiwano ${{ inputs.expected_version }}. Zmerguj odpowiednie tagi stable (v6.1.x)."
-            exit 1
-          fi
-
-      - name: Dodaj SukiSU Ultra
+      - name: Add SukiSU Ultra
         if: ${{ inputs.enable_sukisu }}
         working-directory: kernel
         run: |
           curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" \
             | bash -s "${{ inputs.sukisu_ref }}"
 
-      - name: Dodaj patche SUSFS
+      - name: Apply SUSFS patches
         if: ${{ inputs.enable_sukisu && inputs.enable_susfs }}
         run: |
           git clone --depth=1 -b "${{ inputs.susfs_branch }}" \
@@ -115,22 +120,23 @@ jobs:
           cd kernel
           cp ../susfs/kernel_patches/fs/* fs/
           cp ../susfs/kernel_patches/include/linux/* include/linux/
-          # Patch pod 6.1.x moze dawac konflikty - build ma sie wywrocic, a nie zgadywac
+          # Fail loudly on conflicts instead of guessing
           patch -p1 --no-backup-if-mismatch < ../susfs/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch
           if find . -name '*.rej' | grep -q .; then
-            echo "::error::Patch SUSFS ma odrzucone hunki (*.rej) - popraw recznie"
+            echo "::error::SUSFS patch has rejected hunks (*.rej) - fix manually"
             find . -name '*.rej'
             exit 1
           fi
 
-      - name: Przygotuj konfiguracje
+      - name: Configure kernel
         working-directory: kernel
         run: |
-          make O=out LLVM=1 LLVM_IAS=1 \
-            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            "${{ inputs.defconfig }}"
+          MAKE_ARGS="O=out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+
+          make $MAKE_ARGS "${{ inputs.defconfig }}"
 
           C="scripts/config --file out/.config"
+          cp out/.config ../config.base
 
           $C --set-str LOCALVERSION "${{ inputs.localversion }}"
           $C -d LOCALVERSION_AUTO
@@ -139,38 +145,34 @@ jobs:
             $C -e KSU -e KPROBES -e HAVE_KPROBES -e KPROBE_EVENTS
           fi
 
-          cp out/.config ../config.base
-
           if [ "${{ inputs.tuning_profile }}" = "safe" ] || [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
-            # Zmiany bez wplywu na ABI modulow vendor i layout struktur
+            # ABI-neutral changes (do not affect vendor module compatibility)
             $C -e LRU_GEN -e LRU_GEN_ENABLED
             $C -e TCP_CONG_BBR --set-str DEFAULT_TCP_CONG bbr
             $C -e ZRAM -e ZRAM_DEF_COMP_ZSTD
           fi
 
           if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
-            # UWAGA: te zmiany potrafia zmienic ABI / zachowanie modulow MTK -> bootloop, losowe reboty
+            # WARNING: may change ABI / module behaviour -> bootloops, random reboots
             $C -e LTO_CLANG_THIN -d LTO_NONE
             $C -d HZ_250 -e HZ_300 --set-val HZ 300
             $C -d DEBUG_INFO -d KASAN -d KFENCE -d FTRACE -d DYNAMIC_FTRACE
             $C -d SCHED_DEBUG -d PROFILING -d PM_DEBUG
           fi
 
-          make O=out LLVM=1 LLVM_IAS=1 \
-            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            olddefconfig
+          make $MAKE_ARGS olddefconfig
 
-          echo "=== Roznice wzgledem czystego defconfig ==="
+          echo "=== Differences vs. stock defconfig ==="
           diff <(grep -v '^#' ../config.base | sort) <(grep -v '^#' out/.config | sort) || true
 
-      - name: Cache ccache
+      - name: Restore ccache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
           key: ccache-${{ inputs.kernel_branch }}-${{ github.run_id }}
           restore-keys: ccache-${{ inputs.kernel_branch }}-
 
-      - name: Kompilacja
+      - name: Build
         working-directory: kernel
         run: |
           export CCACHE_DIR=~/.cache/ccache
@@ -182,20 +184,20 @@ jobs:
           ls -lh out/arch/arm64/boot/
           make -s O=out kernelrelease
 
-      - name: Spakuj (AnyKernel3)
+      - name: Package (AnyKernel3)
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
           cp kernel/out/arch/arm64/boot/Image ak3/Image
-          # UWAGA: dopasuj ak3/anykernel.sh (device.name1=aristotle, partycja boot, is_slot_device=auto)
+          # NOTE: edit ak3/anykernel.sh (device.name1=degas, boot partition, is_slot_device=auto)
           cd ak3 && rm -rf .git .github
-          zip -r9 ../Kernel-aristotle-6.1.182.zip . -x '*.md'
+          zip -r9 "../Kernel-degas-${{ inputs.expected_version }}.zip" . -x '*.md'
 
-      - name: Wyslij artefakty
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-aristotle-${{ inputs.expected_version }}
+          name: kernel-degas-${{ inputs.expected_version }}
           path: |
-            Kernel-aristotle-*.zip
+            Kernel-degas-*.zip
             kernel/out/arch/arm64/boot/Image
             kernel/out/.config
             build.log
