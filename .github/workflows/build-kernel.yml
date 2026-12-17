@@ -4,29 +4,25 @@ on:
   workflow_dispatch:
     inputs:
       kernel_repo:
-        description: "Kernel source repository URL"
+        description: "Kernel source repository URL (Android Common Kernel = GKI)"
         required: true
-        default: "https://github.com/MiCode/Xiaomi_Kernel_OpenSource"
+        default: "https://android.googlesource.com/kernel/common"
         type: string
       kernel_branch:
-        description: "Branch or tag (Xiaomi 14T = bsp-degas-u-oss)"
+        description: "GKI release tag (official 6.1.182 build for android14-6.1)"
         required: true
-        default: "bsp-degas-u-oss"
+        default: "android14-6.1-2026-12_r1"
         type: string
       defconfig:
-        description: "Defconfig name (VERIFY in arch/arm64/configs, MTK may use a generic defconfig + device fragments)"
+        description: "Defconfig name"
         required: true
-        default: "degas_defconfig"
+        default: "gki_defconfig"
         type: string
       expected_version:
         description: "Required kernel version. The build stops if the sources do not match exactly"
         required: true
         default: "6.1.182"
         type: string
-      upgrade_sublevel:
-        description: "Apply upstream stable patches (git diff v<current>..v<expected>) to reach the expected version. Conflicts are reported as .rej files and fail the build"
-        type: boolean
-        default: true
       clang_url:
         description: "URL of a clang toolchain tar.gz (must match the branch's build.config; VERIFY this link)"
         required: true
@@ -49,7 +45,7 @@ on:
         default: "gki-android14-6.1"
         type: string
       tuning_profile:
-        description: "none = stock defconfig (recommended first), safe = ABI-neutral tweaks only, aggressive = LTO/HZ/debug off (crash risk)"
+        description: "none = stock GKI (recommended first), safe = MGLRU + BBR, aggressive = safe + ThinLTO/300 Hz/debug off (crash risk)"
         type: choice
         options:
           - none
@@ -58,7 +54,7 @@ on:
         default: none
       localversion:
         description: "Kernel version suffix (CONFIG_LOCALVERSION)"
-        default: "-custom"
+        default: "-android14-11-custom"
         type: string
 
 env:
@@ -69,7 +65,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 350
 
     steps:
       - name: Free up disk space
@@ -90,43 +86,6 @@ jobs:
           git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
             "${{ inputs.kernel_repo }}" kernel
 
-      - name: Upgrade sublevel with upstream stable patches
-        if: ${{ inputs.upgrade_sublevel }}
-        run: |
-          cd kernel
-          CUR="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v"."p"."s}' Makefile)"
-          TARGET="${{ inputs.expected_version }}"
-          echo "Current: $CUR  Target: $TARGET"
-          if [ "$CUR" = "$TARGET" ]; then echo "Already at target, nothing to do."; exit 0; fi
-
-          cd ..
-          mkdir stable && cd stable
-          git init -q
-          git remote add origin https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
-          git fetch --depth=1 -q origin "refs/tags/v$CUR:refs/tags/v$CUR" "refs/tags/v$TARGET:refs/tags/v$TARGET"
-          git diff --binary "v$CUR" "v$TARGET" > ../upstream.patch
-          ls -lh ../upstream.patch
-
-          cd ../kernel
-          # Applies everything that fits, writes *.rej for conflicts (typically files touched by MTK/Xiaomi/Android)
-          if ! git apply --reject --whitespace=nowarn ../upstream.patch; then
-            echo "::error::Upstream patch has conflicts (see *.rej files in the uploaded artifact). Resolve them locally and push the result to your fork."
-            mkdir -p ../rejects
-            find . -name '*.rej' -exec cp --parents {} ../rejects/ \;
-            find . -name '*.rej' | wc -l
-            exit 1
-          fi
-
-      - name: Upload conflicts (if any)
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: upstream-rejects
-          path: |
-            rejects
-            upstream.patch
-          if-no-files-found: ignore
-
       - name: Verify kernel version (before any heavy work)
         working-directory: kernel
         run: |
@@ -136,7 +95,7 @@ jobs:
           ls arch/arm64/configs | grep -iE 'degas|mtk|gki|mgk' || echo "(none matched - listing everything)"
           ls arch/arm64/configs | head -n 50
           if [ "$VER" != "${{ inputs.expected_version }}" ]; then
-            echo "::error::Sources are $VER but ${{ inputs.expected_version }} is required. Merge the upstream stable tags (v6.1.x) or port the platform first."
+            echo "::error::Sources are $VER but ${{ inputs.expected_version }} is required. Check kernel_branch."
             exit 1
           fi
 
@@ -190,13 +149,12 @@ jobs:
           if [ "${{ inputs.tuning_profile }}" = "safe" ] || [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
             # ABI-neutral changes (do not affect vendor module compatibility)
             $C -e LRU_GEN -e LRU_GEN_ENABLED
-            $C -e TCP_CONG_BBR --set-str DEFAULT_TCP_CONG bbr
-            $C -e ZRAM -e ZRAM_DEF_COMP_ZSTD
+            $C -e TCP_CONG_BBR -e DEFAULT_BBR --set-str DEFAULT_TCP_CONG bbr
           fi
 
           if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
             # WARNING: may change ABI / module behaviour -> bootloops, random reboots
-            $C -e LTO_CLANG_THIN -d LTO_NONE
+            $C -e LTO_CLANG_THIN -d LTO_CLANG_FULL -d LTO_NONE
             $C -d HZ_250 -e HZ_300 --set-val HZ 300
             $C -d DEBUG_INFO -d KASAN -d KFENCE -d FTRACE -d DYNAMIC_FTRACE
             $C -d SCHED_DEBUG -d PROFILING -d PM_DEBUG
@@ -230,7 +188,26 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
           cp kernel/out/arch/arm64/boot/Image ak3/Image
-          # NOTE: edit ak3/anykernel.sh (device.name1=degas, boot partition, is_slot_device=auto)
+          cat > ak3/anykernel.sh <<'AK3'
+          ### AnyKernel3 - Xiaomi 14T (degas), GKI: replaces only the kernel in boot
+          properties() { '
+          kernel.string=degas GKI custom
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=degas
+          supported.versions=
+          '; }
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          AK3
           cd ak3 && rm -rf .git .github
           zip -r9 "../Kernel-degas-${{ inputs.expected_version }}.zip" . -x '*.md'
 
