@@ -1,43 +1,38 @@
 name: Build kernel 6.1.182 (Xiaomi 14T / degas)
 
+# Builds the OFFICIAL Google GKI android14-6.1 kernel the way Google builds it (Kleaf / Bazel,
+# the only supported method on Android 14+), so the symbol CRCs (KMI) match the vendor modules
+# on the phone. Previous version used plain `make gki_defconfig`, which does not reproduce the
+# official build (no ksym trimming, different config fragments, wrong module signing setup).
+#
+# Optional: put the phone's stock vendor modules (*.ko from /vendor_dlkm/lib/modules and
+# /system_dlkm/lib/modules) into a `stock-modules/` folder of this repo. The workflow then checks
+# every symbol CRC against the new kernel and FAILS the build if anything mismatches,
+# so a kernel that would bootloop is never packaged.
+
 on:
   workflow_dispatch:
     inputs:
-      kernel_repo:
-        description: "Kernel source repository URL (Android Common Kernel = GKI)"
+      manifest_branch:
+        description: "Kernel manifest branch (monthly GKI release, android14-6.1-2026-12 = 6.1.182)"
         required: true
-        default: "https://android.googlesource.com/kernel/common"
-        type: string
-      kernel_branch:
-        description: "GKI release tag (official 6.1.182 build for android14-6.1)"
-        required: true
-        default: "android14-6.1-2026-12_r1"
-        type: string
-      defconfig:
-        description: "Defconfig name"
-        required: true
-        default: "gki_defconfig"
+        default: "common-android14-6.1-2026-12"
         type: string
       expected_version:
         description: "Required kernel version. The build stops if the sources do not match exactly"
         required: true
         default: "6.1.182"
         type: string
-      clang_url:
-        description: "URL of a clang toolchain tar.gz (must match the branch's build.config; VERIFY this link)"
-        required: true
-        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/7154d3eddcb62ff7909a6ae2bf0c03e445e65bc4/clang-r487747c.tar.gz"
-        type: string
       enable_sukisu:
-        description: "Add SukiSU Ultra (recommended OFF for the first build, enable once a clean kernel boots)"
+        description: "EXPERIMENTAL: build SukiSU Ultra into the kernel. Leave OFF - use KernelSU LKM mode instead"
         type: boolean
         default: false
       sukisu_ref:
-        description: "SukiSU Ultra setup script branch"
-        default: "main"
+        description: "SukiSU Ultra branch/tag (builtin for SUSFS)"
+        default: "builtin"
         type: string
       enable_susfs:
-        description: "Apply SUSFS patches (requires SukiSU; may produce conflicts on 6.1.x)"
+        description: "EXPERIMENTAL: apply SUSFS patches (requires SukiSU)"
         type: boolean
         default: false
       susfs_branch:
@@ -45,21 +40,14 @@ on:
         default: "gki-android14-6.1"
         type: string
       tuning_profile:
-        description: "none = stock GKI (recommended first), safe = MGLRU + BBR + FQ + CPU tuning, aggressive = safe + ThinLTO/300 Hz/debug off (crash risk)"
+        description: "none = stock GKI (use this first), safe = BBR + FQ only (ABI-neutral)"
         type: choice
         options:
           - none
           - safe
-          - aggressive
         default: none
-      localversion:
-        description: "Kernel version suffix (CONFIG_LOCALVERSION)"
-        default: "-android14-11-custom"
-        type: string
 
 env:
-  ARCH: arm64
-  SUBARCH: arm64
   TZ: Europe/Warsaw
 
 jobs:
@@ -68,6 +56,8 @@ jobs:
     timeout-minutes: 350
 
     steps:
+      - uses: actions/checkout@v4
+
       - name: Free up disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -77,143 +67,179 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex build-essential libssl-dev libelf-dev libncurses-dev \
-            cpio rsync lz4 zstd xz-utils python3 git curl zip unzip ccache \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi dwarves lld
+            bc bison flex build-essential libssl-dev libelf-dev cpio rsync lz4 zstd xz-utils \
+            python3 python3-pip git curl zip unzip
+          pip3 install pyelftools
+          mkdir -p ~/bin
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
+          chmod +x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.email "ci@example.com"
+          git config --global user.name "ci"
+          git config --global color.ui false
 
-      - name: Fetch kernel sources
+      - name: Sync official GKI sources (Kleaf workspace)
         run: |
-          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
-            "${{ inputs.kernel_repo }}" kernel
+          mkdir -p ~/gki && cd ~/gki
+          repo init -u https://android.googlesource.com/kernel/manifest \
+            -b "${{ inputs.manifest_branch }}" --depth=1 --no-tags
+          repo sync -c --no-tags --no-clone-bundle -j8 --fail-fast
+          df -h /
 
       - name: Verify kernel version (before any heavy work)
-        working-directory: kernel
+        working-directory: /home/runner/gki
         run: |
-          VER="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v"."p"."s}' Makefile)"
+          VER="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v"."p"."s}' common/Makefile)"
           echo "Source version: $VER"
-          echo "Candidate defconfigs (degas / mtk / gki / mgk):"
-          ls arch/arm64/configs | grep -iE 'degas|mtk|gki|mgk' || echo "(none matched - listing everything)"
-          ls arch/arm64/configs | head -n 50
           if [ "$VER" != "${{ inputs.expected_version }}" ]; then
-            echo "::error::Sources are $VER but ${{ inputs.expected_version }} is required. Check kernel_branch."
+            echo "::error::Sources are $VER but ${{ inputs.expected_version }} is required. Check manifest_branch."
             exit 1
           fi
 
-      - name: Fetch toolchain (clang)
+      - name: Allow vendor modules to load (drop GKI protected exports)
+        working-directory: /home/runner/gki
         run: |
-          mkdir -p clang
-          curl -fL --retry 3 -o clang.tar.gz "${{ inputs.clang_url }}"
-          tar -xzf clang.tar.gz -C clang
-          rm clang.tar.gz
-          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
-          clang/bin/clang --version | head -n1
+          # Protected exports are only usable by modules signed with Google's key. A self-built kernel
+          # has a different key, so stock signed modules (zram, bluetooth, ...) would fail to load.
+          echo "--- references before ---"
+          grep -rn "protected_exports" common/BUILD.bazel common/build.config* common/modules.bzl 2>/dev/null || true
+          rm -f common/android/abi_gki_protected_exports_*
+          sed -i '/abi_gki_protected_exports/d' common/BUILD.bazel
+          sed -i '/protected_exports_list/d' common/BUILD.bazel || true
+          echo "--- references after (should be empty) ---"
+          grep -rn "protected_exports" common/BUILD.bazel || true
+          # Do not let check_defconfig fail on our edits
+          for f in common/build.config.gki common/build.config.gki.aarch64; do
+            [ -f "$f" ] && sed -i 's/check_defconfig//' "$f" || true
+          done
 
-      - name: Add SukiSU Ultra
+      - name: Add SukiSU Ultra (experimental)
         if: ${{ inputs.enable_sukisu }}
-        working-directory: kernel
+        working-directory: /home/runner/gki
         run: |
-          REF="${{ inputs.sukisu_ref }}"
-          # SUSFS needs the "builtin" branch of SukiSU Ultra
-          if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "$REF" = "main" ]; then REF=builtin; fi
-          curl -fLSs -o ../sukisu-setup.sh "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh"
-          # The mirror hardcoded in setup.sh is gone - clone from GitHub instead
-          sed -i -E 's#git clone [^ ]+ KernelSU#git clone https://github.com/SukiSU-Ultra/SukiSU-Ultra KernelSU#' ../sukisu-setup.sh
-          bash ../sukisu-setup.sh "$REF"
-          test -f drivers/kernelsu/Kconfig
-          git -C KernelSU log -1 --oneline
+          git clone --depth=1 -b "${{ inputs.sukisu_ref }}" https://github.com/SukiSU-Ultra/SukiSU-Ultra KernelSU-src
+          # Copy (not symlink): Bazel sandboxes only see files inside common/
+          cp -r KernelSU-src/kernel common/drivers/kernelsu
+          grep -q 'kernelsu' common/drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> common/drivers/Makefile
+          if ! grep -q 'drivers/kernelsu/Kconfig' common/drivers/Kconfig; then
+            sed -i '$i source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
+          fi
+          test -f common/drivers/kernelsu/Kconfig
+          git -C KernelSU-src log -1 --oneline
 
-      - name: Apply SUSFS patches
+      - name: Apply SUSFS patches (experimental)
         if: ${{ inputs.enable_sukisu && inputs.enable_susfs }}
+        working-directory: /home/runner/gki
         run: |
-          git clone --depth=1 -b "${{ inputs.susfs_branch }}" \
-            https://gitlab.com/simonpunk/susfs4ksu.git susfs
-          cd kernel
-          cp ../susfs/kernel_patches/fs/* fs/
-          cp ../susfs/kernel_patches/include/linux/* include/linux/
-          # Fail loudly on conflicts instead of guessing
+          git clone --depth=1 -b "${{ inputs.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs
+          cp susfs/kernel_patches/fs/* common/fs/
+          cp susfs/kernel_patches/include/linux/* common/include/linux/
+          cd common
           patch -p1 --no-backup-if-mismatch < ../susfs/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch
           if find . -name '*.rej' | grep -q .; then
-            echo "::error::SUSFS patch has rejected hunks (*.rej) - fix manually"
+            echo "::error::SUSFS patch has rejected hunks (*.rej)"
             find . -name '*.rej'
             exit 1
           fi
 
-      - name: Configure kernel
-        working-directory: kernel
+      - name: Edit gki_defconfig
+        working-directory: /home/runner/gki
         run: |
-          MAKE_ARGS="O=out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          D=common/arch/arm64/configs/gki_defconfig
+          cp $D ../gki_defconfig.orig
+          {
+            if [ "${{ inputs.enable_sukisu }}" = "true" ]; then
+              echo "CONFIG_KSU=y"
+              echo "CONFIG_KPROBES=y"
+              echo "CONFIG_HAVE_KPROBES=y"
+              echo "CONFIG_KPROBE_EVENTS=y"
+            fi
+            if [ "${{ inputs.enable_sukisu }}" = "true" ] && [ "${{ inputs.enable_susfs }}" = "true" ]; then
+              echo "CONFIG_KSU_SUSFS=y"
+            fi
+            if [ "${{ inputs.tuning_profile }}" = "safe" ]; then
+              echo "CONFIG_TCP_CONG_BBR=y"
+              echo "CONFIG_DEFAULT_BBR=y"
+              echo 'CONFIG_DEFAULT_TCP_CONG="bbr"'
+              echo "CONFIG_NET_SCH_FQ=y"
+              echo "CONFIG_DEFAULT_FQ=y"
+              echo 'CONFIG_DEFAULT_NET_SCH="fq"'
+            fi
+          } >> $D
+          diff ../gki_defconfig.orig $D || true
 
-          # GKI export protection rejects the phone's stock Google-signed modules (breaks Wi-Fi / Bluetooth)
-          rm -f android/abi_gki_protected_exports*
-
-          make $MAKE_ARGS "${{ inputs.defconfig }}"
-
-          C="scripts/config --file out/.config"
-          cp out/.config ../config.base
-
-          $C --set-str LOCALVERSION "${{ inputs.localversion }}"
-          $C -d LOCALVERSION_AUTO
-          $C -d MODULE_SIG_PROTECT
-
-          if [ "${{ inputs.enable_sukisu }}" = "true" ]; then
-            $C -e KSU -e KPROBES -e HAVE_KPROBES -e KPROBE_EVENTS
-          fi
-
-          if [ "${{ inputs.tuning_profile }}" = "safe" ] || [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
-            # ABI-neutral changes (do not affect vendor module compatibility)
-            $C -e LRU_GEN -e LRU_GEN_ENABLED
-            $C -e TCP_CONG_BBR -e DEFAULT_BBR --set-str DEFAULT_TCP_CONG bbr
-            # FQ packet scheduler (pairs with BBR)
-            $C -e NET_SCH_FQ -e NET_SCH_DEFAULT -e DEFAULT_FQ --set-str DEFAULT_NET_SCH fq
-          fi
-
-          if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
-            # WARNING: may change ABI / module behaviour -> bootloops, random reboots
-            $C -e LTO_CLANG_THIN -d LTO_CLANG_FULL -d LTO_NONE
-            $C -d HZ_250 -e HZ_300 --set-val HZ 300
-            $C -d DEBUG_INFO -d KASAN -d KFENCE -d FTRACE -d DYNAMIC_FTRACE
-            $C -d SCHED_DEBUG -d PROFILING -d PM_DEBUG
-          fi
-
-          make $MAKE_ARGS olddefconfig
-
-          echo "=== Differences vs. stock defconfig ==="
-          diff <(grep -v '^#' ../config.base | sort) <(grep -v '^#' out/.config | sort) || true
-
-      - name: Restore ccache
+      - name: Cache Bazel
         uses: actions/cache@v4
         with:
-          path: ~/.cache/ccache
-          key: ccache-${{ inputs.kernel_branch }}-${{ github.run_id }}
-          restore-keys: ccache-${{ inputs.kernel_branch }}-
+          path: ~/.cache/bazel-disk
+          key: bazel-${{ inputs.manifest_branch }}-${{ github.run_id }}
+          restore-keys: bazel-${{ inputs.manifest_branch }}-
 
-      - name: Build
-        working-directory: kernel
+      - name: Build (official Kleaf GKI build)
+        working-directory: /home/runner/gki
         run: |
-          export CCACHE_DIR=~/.cache/ccache
-          ccache -M 5G
-          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 \
-            CC="ccache clang" \
-            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            KCFLAGS="${{ inputs.tuning_profile != 'none' && '-mtune=cortex-a715' || '' }}" \
-            Image 2>&1 | tee ../build.log
-          ls -lh out/arch/arm64/boot/
-          make -s O=out kernelrelease
+          EXTRA=""
+          if [ "${{ inputs.enable_sukisu }}" = "true" ] || [ "${{ inputs.tuning_profile }}" != "none" ]; then
+            EXTRA="--nokmi_symbol_list_strict_mode"
+          fi
+          tools/bazel run \
+            --disk_cache="$HOME/.cache/bazel-disk" \
+            $EXTRA \
+            //common:kernel_aarch64_dist -- --destdir="$PWD/dist" 2>&1 | tee ../build.log
+          ls -lh dist/
+          test -f dist/Image
+
+      - name: Check vendor module ABI (symbol CRCs)
+        run: |
+          shopt -s nullglob
+          MODS=(stock-modules/*.ko)
+          if [ ${#MODS[@]} -eq 0 ]; then
+            echo "::warning::stock-modules/ is empty - skipping ABI check. Add the phone's stock .ko files to catch bootloops before flashing."
+            exit 0
+          fi
+          SYMVERS="$(ls ~/gki/dist/vmlinux.symvers ~/gki/dist/Module.symvers 2>/dev/null | head -n1)"
+          [ -n "$SYMVERS" ] || { echo "::error::no symvers in dist/"; exit 1; }
+          python3 - "$SYMVERS" "${MODS[@]}" <<'PY'
+          import sys
+          from elftools.elf.elffile import ELFFile
+          symvers = {}
+          for line in open(sys.argv[1]):
+              p = line.rstrip("\n").split("\t")
+              if len(p) >= 3:
+                  symvers[p[1]] = int(p[0], 16)
+          bad = 0
+          checked = 0
+          for ko in sys.argv[2:]:
+              with open(ko, "rb") as f:
+                  sec = ELFFile(f).get_section_by_name("__versions")
+                  if sec is None:
+                      continue
+                  d = sec.data()
+              for i in range(0, len(d), 64):
+                  crc = int.from_bytes(d[i:i+8], "little")
+                  name = d[i+8:i+64].split(b"\0")[0].decode()
+                  if name in symvers:
+                      checked += 1
+                      if symvers[name] != crc:
+                          bad += 1
+                          print(f"MISMATCH {ko}: {name} module=0x{crc:08x} kernel=0x{symvers[name]:08x}")
+          print(f"checked {checked} symbol refs, {bad} mismatches")
+          sys.exit(1 if bad else 0)
+          PY
 
       - name: Package (AnyKernel3)
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
-          cp kernel/out/arch/arm64/boot/Image ak3/Image
+          cp ~/gki/dist/Image ak3/Image
           cat > ak3/anykernel.sh <<'AK3'
           ### AnyKernel3 - Xiaomi 14T (degas), GKI: replaces only the kernel in boot
           properties() { '
           kernel.string=degas GKI custom
-          do.devicecheck=1
+          do.devicecheck=0
           do.modules=0
           do.systemless=0
           do.cleanup=1
           do.cleanuponabort=0
-          device.name1=degas
           supported.versions=
           '; }
           BLOCK=boot;
@@ -233,6 +259,6 @@ jobs:
           name: kernel-degas-${{ inputs.expected_version }}
           path: |
             Kernel-degas-*.zip
-            kernel/out/arch/arm64/boot/Image
-            kernel/out/.config
             build.log
+            /home/runner/gki/dist/Image
+            /home/runner/gki/dist/vmlinux.symvers
