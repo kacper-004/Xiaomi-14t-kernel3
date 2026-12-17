@@ -26,7 +26,7 @@ on:
       clang_url:
         description: "URL of a clang toolchain tar.gz (must match the branch's build.config; VERIFY this link)"
         required: true
-        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r487747c.tar.gz"
+        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/7154d3eddcb62ff7909a6ae2bf0c03e445e65bc4/clang-r487747c.tar.gz"
         type: string
       enable_sukisu:
         description: "Add SukiSU Ultra (recommended OFF for the first build, enable once a clean kernel boots)"
@@ -102,7 +102,9 @@ jobs:
       - name: Fetch toolchain (clang)
         run: |
           mkdir -p clang
-          curl -fL "${{ inputs.clang_url }}" | tar -xz -C clang
+          curl -fL --retry 3 -o clang.tar.gz "${{ inputs.clang_url }}"
+          tar -xzf clang.tar.gz -C clang
+          rm clang.tar.gz
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
           clang/bin/clang --version | head -n1
 
