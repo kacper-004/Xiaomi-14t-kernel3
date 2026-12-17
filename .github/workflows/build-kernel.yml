@@ -112,8 +112,15 @@ jobs:
         if: ${{ inputs.enable_sukisu }}
         working-directory: kernel
         run: |
-          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" \
-            | bash -s "${{ inputs.sukisu_ref }}"
+          REF="${{ inputs.sukisu_ref }}"
+          # SUSFS needs the "builtin" branch of SukiSU Ultra
+          if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "$REF" = "main" ]; then REF=builtin; fi
+          curl -fLSs -o ../sukisu-setup.sh "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh"
+          # The mirror hardcoded in setup.sh is gone - clone from GitHub instead
+          sed -i -E 's#git clone [^ ]+ KernelSU#git clone https://github.com/SukiSU-Ultra/SukiSU-Ultra KernelSU#' ../sukisu-setup.sh
+          bash ../sukisu-setup.sh "$REF"
+          test -f drivers/kernelsu/Kconfig
+          git -C KernelSU log -1 --oneline
 
       - name: Apply SUSFS patches
         if: ${{ inputs.enable_sukisu && inputs.enable_susfs }}
