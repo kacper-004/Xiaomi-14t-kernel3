@@ -23,6 +23,10 @@ on:
         required: true
         default: "6.1.182"
         type: string
+      upgrade_sublevel:
+        description: "Apply upstream stable patches (git diff v<current>..v<expected>) to reach the expected version. Conflicts are reported as .rej files and fail the build"
+        type: boolean
+        default: true
       clang_url:
         description: "URL of a clang toolchain tar.gz (must match the branch's build.config; VERIFY this link)"
         required: true
@@ -86,13 +90,51 @@ jobs:
           git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
             "${{ inputs.kernel_repo }}" kernel
 
+      - name: Upgrade sublevel with upstream stable patches
+        if: ${{ inputs.upgrade_sublevel }}
+        run: |
+          cd kernel
+          CUR="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v"."p"."s}' Makefile)"
+          TARGET="${{ inputs.expected_version }}"
+          echo "Current: $CUR  Target: $TARGET"
+          if [ "$CUR" = "$TARGET" ]; then echo "Already at target, nothing to do."; exit 0; fi
+
+          cd ..
+          mkdir stable && cd stable
+          git init -q
+          git remote add origin https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+          git fetch --depth=1 -q origin "refs/tags/v$CUR:refs/tags/v$CUR" "refs/tags/v$TARGET:refs/tags/v$TARGET"
+          git diff --binary "v$CUR" "v$TARGET" > ../upstream.patch
+          ls -lh ../upstream.patch
+
+          cd ../kernel
+          # Applies everything that fits, writes *.rej for conflicts (typically files touched by MTK/Xiaomi/Android)
+          if ! git apply --reject --whitespace=nowarn ../upstream.patch; then
+            echo "::error::Upstream patch has conflicts (see *.rej files in the uploaded artifact). Resolve them locally and push the result to your fork."
+            mkdir -p ../rejects
+            find . -name '*.rej' -exec cp --parents {} ../rejects/ \;
+            find . -name '*.rej' | wc -l
+            exit 1
+          fi
+
+      - name: Upload conflicts (if any)
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-rejects
+          path: |
+            rejects
+            upstream.patch
+          if-no-files-found: ignore
+
       - name: Verify kernel version (before any heavy work)
         working-directory: kernel
         run: |
           VER="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v"."p"."s}' Makefile)"
           echo "Source version: $VER"
-          echo "Available degas-related configs:"
-          ls arch/arm64/configs | grep -i degas || echo "(none found - check the defconfig input)"
+          echo "Candidate defconfigs (degas / mtk / gki / mgk):"
+          ls arch/arm64/configs | grep -iE 'degas|mtk|gki|mgk' || echo "(none matched - listing everything)"
+          ls arch/arm64/configs | head -n 50
           if [ "$VER" != "${{ inputs.expected_version }}" ]; then
             echo "::error::Sources are $VER but ${{ inputs.expected_version }} is required. Merge the upstream stable tags (v6.1.x) or port the platform first."
             exit 1
