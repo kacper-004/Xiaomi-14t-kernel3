@@ -18,10 +18,35 @@ on:
         required: true
         default: "common-android14-6.1-2026-12"
         type: string
+      kernel_repo:
+        description: "OPTIONAL override of the kernel sources (replaces common/). Empty = official Google sources from the manifest"
+        required: false
+        default: ""
+        type: string
+      kernel_branch:
+        description: "Branch/tag for kernel_repo (e.g. android14-6.1-2026-12_r1). Used only when kernel_repo is set"
+        required: false
+        default: "android14-6.1-2026-12_r1"
+        type: string
+      defconfig:
+        description: "Defconfig name from arch/arm64/configs (copied over gki_defconfig if different)"
+        required: true
+        default: "gki_defconfig"
+        type: string
       expected_version:
         description: "Required kernel version. The build stops if the sources do not match exactly"
         required: true
         default: "6.1.182"
+        type: string
+      clang_url:
+        description: "OPTIONAL clang toolchain tar.gz override. Empty = Google's matching prebuilt (recommended). If set, must match common/build.config.constants CLANG_VERSION"
+        required: false
+        default: ""
+        type: string
+      localversion:
+        description: "Kernel version suffix (CONFIG_LOCALVERSION)"
+        required: false
+        default: "-android14-11-custom"
         type: string
       enable_sukisu:
         description: "EXPERIMENTAL: build SukiSU Ultra into the kernel. Leave OFF - use KernelSU LKM mode instead"
@@ -40,11 +65,12 @@ on:
         default: "gki-android14-6.1"
         type: string
       tuning_profile:
-        description: "none = stock GKI (use this first), safe = BBR + FQ only (ABI-neutral)"
+        description: "none = stock GKI (use first), safe = MGLRU + BBR + FQ (ABI-neutral), aggressive = safe + ThinLTO/300 Hz/debug off (bootloop risk)"
         type: choice
         options:
           - none
           - safe
+          - aggressive
         default: none
 
 env:
@@ -85,6 +111,34 @@ jobs:
             -b "${{ inputs.manifest_branch }}" --depth=1 --no-tags
           repo sync -c --no-tags --no-clone-bundle -j8 --fail-fast
           df -h /
+
+      - name: Override kernel sources (optional)
+        if: ${{ inputs.kernel_repo != '' }}
+        working-directory: /home/runner/gki
+        run: |
+          rm -rf common
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" common
+
+      - name: Override toolchain (optional)
+        if: ${{ inputs.clang_url != '' }}
+        working-directory: /home/runner/gki
+        run: |
+          . common/build.config.constants
+          echo "Kleaf expects clang $CLANG_VERSION"
+          DEST="prebuilts/clang/host/linux-x86/clang-$CLANG_VERSION"
+          rm -rf "$DEST" && mkdir -p "$DEST"
+          curl -fL --retry 3 -o clang.tar.gz "${{ inputs.clang_url }}"
+          tar -xzf clang.tar.gz -C "$DEST"
+          rm clang.tar.gz
+          "$DEST/bin/clang" --version | head -n1
+
+      - name: Select defconfig
+        working-directory: /home/runner/gki
+        run: |
+          if [ "${{ inputs.defconfig }}" != "gki_defconfig" ]; then
+            test -f "common/arch/arm64/configs/${{ inputs.defconfig }}"
+            cp "common/arch/arm64/configs/${{ inputs.defconfig }}" common/arch/arm64/configs/gki_defconfig
+          fi
 
       - name: Verify kernel version (before any heavy work)
         working-directory: /home/runner/gki
@@ -148,6 +202,9 @@ jobs:
           D=common/arch/arm64/configs/gki_defconfig
           cp $D ../gki_defconfig.orig
           {
+            echo 'CONFIG_LOCALVERSION="${{ inputs.localversion }}"'
+            echo "# CONFIG_LOCALVERSION_AUTO is not set"
+            echo "# CONFIG_MODULE_SIG_PROTECT is not set"
             if [ "${{ inputs.enable_sukisu }}" = "true" ]; then
               echo "CONFIG_KSU=y"
               echo "CONFIG_KPROBES=y"
@@ -157,13 +214,28 @@ jobs:
             if [ "${{ inputs.enable_sukisu }}" = "true" ] && [ "${{ inputs.enable_susfs }}" = "true" ]; then
               echo "CONFIG_KSU_SUSFS=y"
             fi
-            if [ "${{ inputs.tuning_profile }}" = "safe" ]; then
+            if [ "${{ inputs.tuning_profile }}" = "safe" ] || [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
+              echo "CONFIG_LRU_GEN=y"
+              echo "CONFIG_LRU_GEN_ENABLED=y"
               echo "CONFIG_TCP_CONG_BBR=y"
               echo "CONFIG_DEFAULT_BBR=y"
               echo 'CONFIG_DEFAULT_TCP_CONG="bbr"'
               echo "CONFIG_NET_SCH_FQ=y"
               echo "CONFIG_DEFAULT_FQ=y"
               echo 'CONFIG_DEFAULT_NET_SCH="fq"'
+            fi
+            if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
+              # WARNING: may change ABI / module behaviour -> bootloops, random reboots
+              echo "CONFIG_HZ_300=y"
+              echo "# CONFIG_HZ_250 is not set"
+              echo "CONFIG_HZ=300"
+              echo "# CONFIG_DEBUG_INFO is not set"
+              echo "# CONFIG_KASAN is not set"
+              echo "# CONFIG_KFENCE is not set"
+              echo "# CONFIG_FTRACE is not set"
+              echo "# CONFIG_SCHED_DEBUG is not set"
+              echo "# CONFIG_PROFILING is not set"
+              echo "# CONFIG_PM_DEBUG is not set"
             fi
           } >> $D
           diff ../gki_defconfig.orig $D || true
@@ -181,6 +253,9 @@ jobs:
           EXTRA=""
           if [ "${{ inputs.enable_sukisu }}" = "true" ] || [ "${{ inputs.tuning_profile }}" != "none" ]; then
             EXTRA="--nokmi_symbol_list_strict_mode"
+          fi
+          if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
+            EXTRA="$EXTRA --lto=thin"
           fi
           tools/bazel run \
             --disk_cache="$HOME/.cache/bazel-disk" \
@@ -235,11 +310,13 @@ jobs:
           ### AnyKernel3 - Xiaomi 14T (degas), GKI: replaces only the kernel in boot
           properties() { '
           kernel.string=degas GKI custom
-          do.devicecheck=0
+          do.devicecheck=1
           do.modules=0
           do.systemless=0
           do.cleanup=1
           do.cleanuponabort=0
+          device.name1=degas
+          device.name2=Xiaomi 14T
           supported.versions=
           '; }
           BLOCK=boot;
