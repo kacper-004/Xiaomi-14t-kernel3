@@ -45,7 +45,7 @@ on:
         default: "gki-android14-6.1"
         type: string
       tuning_profile:
-        description: "none = stock GKI (recommended first), safe = MGLRU + BBR, aggressive = safe + ThinLTO/300 Hz/debug off (crash risk)"
+        description: "none = stock GKI (recommended first), safe = MGLRU + BBR + FQ + CPU tuning, aggressive = safe + ThinLTO/300 Hz/debug off (crash risk)"
         type: choice
         options:
           - none
@@ -143,6 +143,9 @@ jobs:
         run: |
           MAKE_ARGS="O=out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
 
+          # GKI export protection rejects the phone's stock Google-signed modules (breaks Wi-Fi / Bluetooth)
+          rm -f android/abi_gki_protected_exports*
+
           make $MAKE_ARGS "${{ inputs.defconfig }}"
 
           C="scripts/config --file out/.config"
@@ -150,6 +153,7 @@ jobs:
 
           $C --set-str LOCALVERSION "${{ inputs.localversion }}"
           $C -d LOCALVERSION_AUTO
+          $C -d MODULE_SIG_PROTECT
 
           if [ "${{ inputs.enable_sukisu }}" = "true" ]; then
             $C -e KSU -e KPROBES -e HAVE_KPROBES -e KPROBE_EVENTS
@@ -159,6 +163,8 @@ jobs:
             # ABI-neutral changes (do not affect vendor module compatibility)
             $C -e LRU_GEN -e LRU_GEN_ENABLED
             $C -e TCP_CONG_BBR -e DEFAULT_BBR --set-str DEFAULT_TCP_CONG bbr
+            # FQ packet scheduler (pairs with BBR)
+            $C -e NET_SCH_FQ -e NET_SCH_DEFAULT -e DEFAULT_FQ --set-str DEFAULT_NET_SCH fq
           fi
 
           if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
@@ -189,6 +195,7 @@ jobs:
           make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 \
             CC="ccache clang" \
             CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="${{ inputs.tuning_profile != 'none' && '-mtune=cortex-a715' || '' }}" \
             Image 2>&1 | tee ../build.log
           ls -lh out/arch/arm64/boot/
           make -s O=out kernelrelease
