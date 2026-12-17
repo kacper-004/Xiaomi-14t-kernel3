@@ -1,0 +1,201 @@
+name: Build kernel 6.1.182 (Xiaomi 14T / aristotle)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "URL repo ze zrodlami kernela (Xiaomi / wlasny fork)"
+        required: true
+        type: string
+      kernel_branch:
+        description: "Branch / tag"
+        required: true
+        type: string
+      defconfig:
+        description: "Defconfig (np. aristotle_defconfig, sprawdz w arch/arm64/configs)"
+        required: true
+        default: "aristotle_defconfig"
+        type: string
+      expected_version:
+        description: "Wymagana wersja kernela (build padnie, jesli sie nie zgadza)"
+        required: true
+        default: "6.1.182"
+        type: string
+      clang_url:
+        description: "URL archiwum tar.gz z clangiem (zgodnym z android14-6.1, np. clang-r487747c)"
+        required: true
+        type: string
+      enable_sukisu:
+        description: "Dodaj SukiSU Ultra"
+        type: boolean
+        default: true
+      sukisu_ref:
+        description: "Branch skryptu setup SukiSU"
+        default: "main"
+        type: string
+      enable_susfs:
+        description: "Zaaplikuj patche SUSFS (wymaga SukiSU)"
+        type: boolean
+        default: false
+      susfs_branch:
+        description: "Branch susfs4ksu"
+        default: "gki-android14-6.1"
+        type: string
+      tuning_profile:
+        description: "Profil tuningu: none = czysty defconfig, safe = tylko zmiany bez wplywu na ABI/moduly, aggressive = LTO/HZ/wylaczanie debugu (ryzyko crashy)"
+        type: choice
+        options:
+          - safe
+          - none
+          - aggressive
+        default: safe
+      localversion:
+        description: "Sufiks wersji (CONFIG_LOCALVERSION)"
+        default: "-custom"
+        type: string
+
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  TZ: Europe/Warsaw
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Zwolnij miejsce na dysku
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Zaleznosci
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex build-essential libssl-dev libelf-dev libncurses-dev \
+            cpio rsync lz4 zstd xz-utils python3 git curl zip unzip ccache \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi dwarves lld
+
+      - name: Pobierz zrodla kernela
+        run: |
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
+            "${{ inputs.kernel_repo }}" kernel
+
+      - name: Pobierz toolchain (clang)
+        run: |
+          mkdir -p clang
+          curl -fL "${{ inputs.clang_url }}" | tar -xz -C clang
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+          clang/bin/clang --version | head -n1
+
+      - name: Sprawdz wersje zrodel
+        working-directory: kernel
+        run: |
+          VER=$(make -s kernelversion)
+          echo "Wersja zrodel: $VER"
+          if [ "$VER" != "${{ inputs.expected_version }}" ]; then
+            echo "::error::Zrodla maja wersje $VER, a oczekiwano ${{ inputs.expected_version }}. Zmerguj odpowiednie tagi stable (v6.1.x)."
+            exit 1
+          fi
+
+      - name: Dodaj SukiSU Ultra
+        if: ${{ inputs.enable_sukisu }}
+        working-directory: kernel
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" \
+            | bash -s "${{ inputs.sukisu_ref }}"
+
+      - name: Dodaj patche SUSFS
+        if: ${{ inputs.enable_sukisu && inputs.enable_susfs }}
+        run: |
+          git clone --depth=1 -b "${{ inputs.susfs_branch }}" \
+            https://gitlab.com/simonpunk/susfs4ksu.git susfs
+          cd kernel
+          cp ../susfs/kernel_patches/fs/* fs/
+          cp ../susfs/kernel_patches/include/linux/* include/linux/
+          # Patch pod 6.1.x moze dawac konflikty - build ma sie wywrocic, a nie zgadywac
+          patch -p1 --no-backup-if-mismatch < ../susfs/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch
+          if find . -name '*.rej' | grep -q .; then
+            echo "::error::Patch SUSFS ma odrzucone hunki (*.rej) - popraw recznie"
+            find . -name '*.rej'
+            exit 1
+          fi
+
+      - name: Przygotuj konfiguracje
+        working-directory: kernel
+        run: |
+          make O=out LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            "${{ inputs.defconfig }}"
+
+          C="scripts/config --file out/.config"
+
+          $C --set-str LOCALVERSION "${{ inputs.localversion }}"
+          $C -d LOCALVERSION_AUTO
+
+          if [ "${{ inputs.enable_sukisu }}" = "true" ]; then
+            $C -e KSU -e KPROBES -e HAVE_KPROBES -e KPROBE_EVENTS
+          fi
+
+          cp out/.config ../config.base
+
+          if [ "${{ inputs.tuning_profile }}" = "safe" ] || [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
+            # Zmiany bez wplywu na ABI modulow vendor i layout struktur
+            $C -e LRU_GEN -e LRU_GEN_ENABLED
+            $C -e TCP_CONG_BBR --set-str DEFAULT_TCP_CONG bbr
+            $C -e ZRAM -e ZRAM_DEF_COMP_ZSTD
+          fi
+
+          if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
+            # UWAGA: te zmiany potrafia zmienic ABI / zachowanie modulow MTK -> bootloop, losowe reboty
+            $C -e LTO_CLANG_THIN -d LTO_NONE
+            $C -d HZ_250 -e HZ_300 --set-val HZ 300
+            $C -d DEBUG_INFO -d KASAN -d KFENCE -d FTRACE -d DYNAMIC_FTRACE
+            $C -d SCHED_DEBUG -d PROFILING -d PM_DEBUG
+          fi
+
+          make O=out LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            olddefconfig
+
+          echo "=== Roznice wzgledem czystego defconfig ==="
+          diff <(grep -v '^#' ../config.base | sort) <(grep -v '^#' out/.config | sort) || true
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ inputs.kernel_branch }}-${{ github.run_id }}
+          restore-keys: ccache-${{ inputs.kernel_branch }}-
+
+      - name: Kompilacja
+        working-directory: kernel
+        run: |
+          export CCACHE_DIR=~/.cache/ccache
+          ccache -M 5G
+          make -j"$(nproc)" O=out LLVM=1 LLVM_IAS=1 \
+            CC="ccache clang" \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image 2>&1 | tee ../build.log
+          ls -lh out/arch/arm64/boot/
+          make -s O=out kernelrelease
+
+      - name: Spakuj (AnyKernel3)
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cp kernel/out/arch/arm64/boot/Image ak3/Image
+          # UWAGA: dopasuj ak3/anykernel.sh (device.name1=aristotle, partycja boot, is_slot_device=auto)
+          cd ak3 && rm -rf .git .github
+          zip -r9 ../Kernel-aristotle-6.1.182.zip . -x '*.md'
+
+      - name: Wyslij artefakty
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-aristotle-${{ inputs.expected_version }}
+          path: |
+            Kernel-aristotle-*.zip
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/.config
+            build.log
