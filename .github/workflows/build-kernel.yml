@@ -1,4 +1,4 @@
-name: Build kernel 6.1.182 (Xiaomi 14T / degas)
+name: Build Kacper-Ports-Kernel-4-Degas (6.1.182 / Xiaomi 14T)
 
 on:
   workflow_dispatch:
@@ -53,8 +53,8 @@ on:
           - aggressive
         default: none
       localversion:
-        description: "Optional extra kernel suffix (leave empty to keep the stock GKI -android14-11 release)"
-        default: ""
+        description: "Optional extra kernel suffix (default: Kacper-Ports-Kernel-4-Degas; stock KMI -android14-11 is appended automatically)"
+        default: "-Kacper-Ports-Kernel-4-Degas"
         type: string
 
 env:
@@ -214,7 +214,7 @@ jobs:
           cat > ak3/anykernel.sh <<'AK3'
           ### AnyKernel3 - Xiaomi 14T (degas), GKI: replaces only the kernel in boot
           properties() { '
-          kernel.string=degas GKI custom
+          kernel.string=Kacper-Ports-Kernel-4-Degas
           do.devicecheck=1
           do.modules=0
           do.systemless=0
@@ -232,14 +232,14 @@ jobs:
           flash_boot;
           AK3
           cd ak3 && rm -rf .git .github
-          zip -r9 "../Kernel-degas-${{ inputs.expected_version }}.zip" . -x '*.md'
+          zip -r9 "../Kacper-Ports-Kernel-4-Degas-${{ inputs.expected_version }}.zip" . -x '*.md'
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-degas-${{ inputs.expected_version }}
+          name: Kacper-Ports-Kernel-4-Degas-${{ inputs.expected_version }}
           path: |
-            Kernel-degas-*.zip
+            Kacper-Ports-Kernel-4-Degas-*.zip
             kernel/out/arch/arm64/boot/Image
             kernel/out/.config
             build.log
