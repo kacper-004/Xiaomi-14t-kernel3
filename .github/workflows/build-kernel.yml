@@ -45,7 +45,7 @@ on:
         default: "gki-android14-6.1"
         type: string
       tuning_profile:
-        description: "none = stock GKI (recommended first), safe = MGLRU + BBR, aggressive = safe + debug/ftrace overhead off (never changes HZ or LTO)"
+        description: "none = stock GKI (recommended first), safe = MGLRU + BBR, aggressive = safe + KASAN/KFENCE/INIT_ON_ALLOC off (no HZ/LTO/ABI change)"
         type: choice
         options:
           - none
@@ -61,6 +61,8 @@ env:
   ARCH: arm64
   SUBARCH: arm64
   TZ: Europe/Warsaw
+  # Bump this on every workflow change so the build log tells you which YAML ran.
+  WORKFLOW_REV: "2026-12-19-v4"
   # ACK/GKI build variables used by the stock build (build.config.common/constants).
   # They keep the release string as *-android14-11 and match stock compiler flags.
   BRANCH: android14-6.1
@@ -75,6 +77,8 @@ jobs:
     steps:
       - name: Free up disk space
         run: |
+          echo "=== WORKFLOW_REV=$WORKFLOW_REV ==="
+          echo "profile=${{ inputs.tuning_profile }} sukisu=${{ inputs.enable_sukisu }} susfs=${{ inputs.enable_susfs }}"
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
@@ -221,16 +225,22 @@ jobs:
           fi
 
           if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
-            # Debug/overhead removal only: no HZ, no LTO, no ABI changes.
-            $C -d DEBUG_INFO -d KASAN -d KFENCE
-            $C -d SCHED_DEBUG -d PROFILING -d PM_DEBUG
-            # SukiSU needs tracepoints/ftrace for its syscall hook.
-            if [ "${{ inputs.enable_sukisu }}" != "true" ]; then
-              $C -d FTRACE -d DYNAMIC_FTRACE
-            fi
+            # Perf-only, all ABI-neutral (no HZ/LTO/CFI/SCS changes):
+            #  - KASAN/KFENCE: GKI runs them in sample mode; off is the single
+            #    biggest win on this kernel.
+            #  - INIT_ON_ALLOC: stock GKI zeroes every allocation; off saves
+            #    a few percent on allocation-heavy workloads.
+            #  - DEBUG_INFO: runtime-neutral, only affects vmlinux size/BTF.
+            $C -d KASAN -d KFENCE -d INIT_ON_ALLOC_DEFAULT_ON -d DEBUG_INFO
           fi
 
           make $MAKE_ARGS olddefconfig
+
+          # Hard guard: if any of these regress, the build stops instead of
+          # producing a kernel that hangs on the boot logo.
+          grep -q '^CONFIG_HZ_250=y' out/.config || { echo "::error::HZ is not 250"; exit 1; }
+          grep -q '^CONFIG_LTO_NONE=y' out/.config || { echo "::error::LTO is not disabled"; exit 1; }
+          grep -q '^CONFIG_MODULE_SIG_PROTECT=y' out/.config && { echo "::error::MODULE_SIG_PROTECT is enabled"; exit 1; } || true
 
           echo "=== GKI ABI guards (must show HZ_250, LTO_NONE, no MODULE_SIG_PROTECT) ==="
           grep -E 'CONFIG_(HZ|HZ_[0-9]+|LTO_[A-Z_]+|MODULE_SIG)' out/.config || true
