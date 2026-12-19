@@ -167,6 +167,9 @@ jobs:
 
           if [ "${{ inputs.enable_sukisu }}" = "true" ]; then
             $C -e KSU -e KPROBES -e HAVE_KPROBES -e KPROBE_EVENTS
+            # SukiSU uses register_trace_prio_sys_enter(), which only exists
+            # when CONFIG_TRACEPOINTS is enabled.
+            $C -e TRACEPOINTS
           fi
 
           if [ "${{ inputs.tuning_profile }}" = "safe" ] || [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
@@ -179,7 +182,11 @@ jobs:
             # WARNING: may change ABI / module behaviour -> bootloops, random reboots
             $C -e LTO_CLANG_THIN -d LTO_CLANG_FULL -d LTO_NONE
             $C -d HZ_250 -e HZ_300 --set-val HZ 300
-            $C -d DEBUG_INFO -d KASAN -d KFENCE -d FTRACE -d DYNAMIC_FTRACE
+            $C -d DEBUG_INFO -d KASAN -d KFENCE
+            # SukiSU needs tracepoints for its syscall hook.
+            if [ "${{ inputs.enable_sukisu }}" != "true" ]; then
+              $C -d FTRACE -d DYNAMIC_FTRACE
+            fi
             $C -d SCHED_DEBUG -d PROFILING -d PM_DEBUG
           fi
 
