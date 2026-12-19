@@ -29,11 +29,11 @@ on:
         default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/7154d3eddcb62ff7909a6ae2bf0c03e445e65bc4/clang-r487747c.tar.gz"
         type: string
       enable_sukisu:
-        description: "Add SukiSU Ultra (recommended OFF for the first build, enable once a clean kernel boots)"
+        description: "Add SukiSU-Nova root (latest upstream, UAPI 7). Recommended OFF for the first build, enable once a clean kernel boots"
         type: boolean
         default: false
       sukisu_ref:
-        description: "SukiSU Ultra setup script branch"
+        description: "SukiSU-Nova ref: main (newest, UAPI 7) or v3.0.0 (release tag)"
         default: "main"
         type: string
       enable_susfs:
@@ -45,7 +45,7 @@ on:
         default: "gki-android14-6.1"
         type: string
       tuning_profile:
-        description: "none = stock GKI (recommended first), safe = MGLRU + BBR, aggressive = safe + ThinLTO/300 Hz/debug off (crash risk)"
+        description: "none = stock GKI (recommended first), safe = MGLRU + BBR, aggressive = safe + debug/ftrace overhead off (never changes HZ or LTO)"
         type: choice
         options:
           - none
@@ -113,19 +113,51 @@ jobs:
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
           clang/bin/clang --version | head -n1
 
-      - name: Add SukiSU Ultra
+      - name: Add SukiSU-Nova
         if: ${{ inputs.enable_sukisu }}
         working-directory: kernel
         run: |
           REF="${{ inputs.sukisu_ref }}"
-          # SUSFS needs the "builtin" branch of SukiSU Ultra
+          # SUSFS integration lives on the "builtin" branch of SukiSU
           if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "$REF" = "main" ]; then REF=builtin; fi
-          curl -fLSs -o ../sukisu-setup.sh "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh"
-          # The mirror hardcoded in setup.sh is gone - clone from GitHub instead
-          sed -i -E 's#git clone [^ ]+ KernelSU#git clone https://github.com/SukiSU-Ultra/SukiSU-Ultra KernelSU#' ../sukisu-setup.sh
+
+          # SukiSU-Nova upstream lives on Forgejo; the GitHub repo
+          # (SukiSU-Nova/SukiSU-Nova) is only a stale mirror (UAPI 6).
+          UPSTREAM="https://git.nya.shirkneko.top:20003/shirkneko/SukiSU"
+          MIRROR="https://github.com/SukiSU-Nova/SukiSU-Nova"
+
+          fetch_setup() {
+            curl -fLSs --retry 3 --retry-delay 5 --connect-timeout 20 \
+              -o ../sukisu-setup.sh "$1"
+          }
+
+          if fetch_setup "$UPSTREAM/raw/branch/main/kernel/setup.sh"; then
+            echo "[+] setup.sh from $UPSTREAM"
+          else
+            echo "::warning::SukiSU-Nova Forgejo unreachable, using the GitHub mirror"
+            fetch_setup "$MIRROR/raw/main/kernel/setup.sh"
+          fi
+
+          # Clone with full history ourselves: KSU_VERSION is derived from
+          # `git rev-list --count`, so a shallow clone would report 30000.
+          if ! git clone "$UPSTREAM" KernelSU; then
+            echo "::warning::Forgejo clone failed, falling back to the GitHub mirror (may be older)"
+            git clone "$MIRROR" KernelSU
+          fi
+
           bash ../sukisu-setup.sh "$REF"
           test -f drivers/kernelsu/Kconfig
           git -C KernelSU log -1 --oneline
+
+          # The manager shows "Kernel update required" when its UAPI version is
+          # higher than the kernel's, so surface the value in the log.
+          UAPI="$(grep -rhoE 'KERNEL_SU_UAPI_VERSION[^0-9]*[0-9]+' \
+            KernelSU/uapi/supercall.h KernelSU/kernel/include/uapi/supercall.h 2>/dev/null \
+            | grep -oE '[0-9]+$' | head -n1)"
+          echo "[+] KernelSU UAPI version: ${UAPI:-unknown} (SukiSU-Nova manager v3.0.0-r1 needs 7)"
+          if [ -n "$UAPI" ] && [ "$UAPI" -lt 7 ]; then
+            echo "::warning::KernelSU UAPI $UAPI < 7 - the manager will still ask for a kernel update"
+          fi
 
       - name: Apply SUSFS patches
         if: ${{ inputs.enable_sukisu && inputs.enable_susfs }}
@@ -166,11 +198,21 @@ jobs:
           $C -d MODULE_SIG_FORCE
 
           if [ "${{ inputs.enable_sukisu }}" = "true" ]; then
-            $C -e KSU -e KPROBES -e HAVE_KPROBES -e KPROBE_EVENTS
-            # SukiSU uses register_trace_prio_sys_enter(), which only exists
-            # when CONFIG_TRACEPOINTS is enabled.
+            # SukiSU-Nova Kconfig: KSU depends on KPROBES && EXT4_FS.
+            $C -e KSU -e KPROBES -e KRETPROBES -e HAVE_KPROBES -e KPROBE_EVENTS
+            # SukiSU hooks syscalls through register_trace_prio_sys_enter(),
+            # which only exists when CONFIG_TRACEPOINTS is enabled.
             $C -e TRACEPOINTS
           fi
+
+          # HARD REQUIREMENT: GKI stays at HZ=250. Every vendor module in
+          # vendor_dlkm/system_dlkm was compiled against HZ=250, so changing it
+          # (e.g. HZ=300) desynchronises all timeouts/jiffies conversions and
+          # the device hangs at the boot logo.
+          $C -e HZ_250 -d HZ_300 -d HZ_1000 --set-val HZ 250
+          # This workflow builds with a plain `make`, so keep the stock no-LTO
+          # setup; switching to ThinLTO changes code generation for no gain.
+          $C -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE
 
           if [ "${{ inputs.tuning_profile }}" = "safe" ] || [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
             # ABI-neutral changes (do not affect vendor module compatibility)
@@ -179,18 +221,19 @@ jobs:
           fi
 
           if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
-            # WARNING: may change ABI / module behaviour -> bootloops, random reboots
-            $C -e LTO_CLANG_THIN -d LTO_CLANG_FULL -d LTO_NONE
-            $C -d HZ_250 -e HZ_300 --set-val HZ 300
+            # Debug/overhead removal only: no HZ, no LTO, no ABI changes.
             $C -d DEBUG_INFO -d KASAN -d KFENCE
-            # SukiSU needs tracepoints for its syscall hook.
+            $C -d SCHED_DEBUG -d PROFILING -d PM_DEBUG
+            # SukiSU needs tracepoints/ftrace for its syscall hook.
             if [ "${{ inputs.enable_sukisu }}" != "true" ]; then
               $C -d FTRACE -d DYNAMIC_FTRACE
             fi
-            $C -d SCHED_DEBUG -d PROFILING -d PM_DEBUG
           fi
 
           make $MAKE_ARGS olddefconfig
+
+          echo "=== GKI ABI guards (must show HZ_250, LTO_NONE, no MODULE_SIG_PROTECT) ==="
+          grep -E 'CONFIG_(HZ|HZ_[0-9]+|LTO_[A-Z_]+|MODULE_SIG)' out/.config || true
 
           echo "=== Differences vs. stock defconfig ==="
           diff <(grep -v '^#' ../config.base | sort) <(grep -v '^#' out/.config | sort) || true
