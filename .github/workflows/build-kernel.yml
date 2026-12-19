@@ -52,6 +52,18 @@ on:
           - safe
           - aggressive
         default: none
+      aggressive_keep_kasan:
+        description: "aggressive only: leave KASAN/KFENCE ON (bisect helper - use when testing which switch breaks boot)"
+        type: boolean
+        default: false
+      aggressive_keep_init_on_alloc:
+        description: "aggressive only: leave INIT_ON_ALLOC ON (bisect helper)"
+        type: boolean
+        default: false
+      aggressive_keep_debug_info:
+        description: "aggressive only: leave DEBUG_INFO ON (bisect helper)"
+        type: boolean
+        default: false
       localversion:
         description: "Optional extra kernel suffix (default: Kacper-Ports-Kernel-4-Degas; stock KMI -android14-11 is appended automatically)"
         default: "-Kacper-Ports-Kernel-4-Degas"
@@ -62,7 +74,7 @@ env:
   SUBARCH: arm64
   TZ: Europe/Warsaw
   # Bump this on every workflow change so the build log tells you which YAML ran.
-  WORKFLOW_REV: "2026-12-19-v4"
+  WORKFLOW_REV: "2026-12-19-v5"
   # ACK/GKI build variables used by the stock build (build.config.common/constants).
   # They keep the release string as *-android14-11 and match stock compiler flags.
   BRANCH: android14-6.1
@@ -225,13 +237,18 @@ jobs:
           fi
 
           if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
-            # Perf-only, all ABI-neutral (no HZ/LTO/CFI/SCS changes):
-            #  - KASAN/KFENCE: GKI runs them in sample mode; off is the single
-            #    biggest win on this kernel.
-            #  - INIT_ON_ALLOC: stock GKI zeroes every allocation; off saves
-            #    a few percent on allocation-heavy workloads.
-            #  - DEBUG_INFO: runtime-neutral, only affects vmlinux size/BTF.
-            $C -d KASAN -d KFENCE -d INIT_ON_ALLOC_DEFAULT_ON -d DEBUG_INFO
+            # Perf-only, all ABI-neutral (no HZ/LTO/CFI/SCS changes).
+            # Each switch has a "keep" flag so a bootloop can be bisected
+            # without editing this file: keep exactly one feature ON.
+            if [ "${{ inputs.aggressive_keep_kasan }}" != "true" ]; then
+              $C -d KASAN -d KFENCE
+            fi
+            if [ "${{ inputs.aggressive_keep_init_on_alloc }}" != "true" ]; then
+              $C -d INIT_ON_ALLOC_DEFAULT_ON
+            fi
+            if [ "${{ inputs.aggressive_keep_debug_info }}" != "true" ]; then
+              $C -d DEBUG_INFO
+            fi
           fi
 
           make $MAKE_ARGS olddefconfig
