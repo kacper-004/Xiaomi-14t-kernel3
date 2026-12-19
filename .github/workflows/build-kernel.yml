@@ -33,7 +33,7 @@ on:
         type: boolean
         default: false
       sukisu_ref:
-        description: "SukiSU-Nova ref: main (newest, UAPI 7) or v3.0.0 (release tag)"
+        description: "SukiSU-Nova ref: use main (newest, UAPI 7). Release tags are UAPI 6 and will still show 'Kernel update required'"
         default: "main"
         type: string
       enable_susfs:
@@ -45,25 +45,21 @@ on:
         default: "gki-android14-6.1"
         type: string
       tuning_profile:
-        description: "none = stock GKI (recommended first), safe = MGLRU + BBR, aggressive = safe + KASAN/KFENCE/INIT_ON_ALLOC off (no HZ/LTO/ABI change)"
+        description: "none = stock GKI (recommended first), safe = MGLRU + BBR, aggressive = safe + INIT_ON_ALLOC/DEBUG_INFO off + fq, battery = aggressive + power-efficient workqueues (KASAN stays on: required on degas)"
         type: choice
         options:
           - none
           - safe
           - aggressive
+          - battery
         default: none
-      aggressive_keep_kasan:
-        description: "aggressive only: leave KASAN/KFENCE ON (bisect helper - use when testing which switch breaks boot)"
-        type: boolean
-        default: false
-      aggressive_keep_init_on_alloc:
-        description: "aggressive only: leave INIT_ON_ALLOC ON (bisect helper)"
-        type: boolean
-        default: false
-      aggressive_keep_debug_info:
-        description: "aggressive only: leave DEBUG_INFO ON (bisect helper)"
-        type: boolean
-        default: false
+      lto:
+        description: "Link Time Optimization: none = stock/no-LTO (recommended), thin = ThinLTO (experimental, compile-time perf test; changes whole-Image codegen; test without root first)"
+        type: choice
+        options:
+          - none
+          - thin
+        default: none
       localversion:
         description: "Optional extra kernel suffix (default: Kacper-Ports-Kernel-4-Degas; stock KMI -android14-11 is appended automatically)"
         default: "-Kacper-Ports-Kernel-4-Degas"
@@ -74,7 +70,7 @@ env:
   SUBARCH: arm64
   TZ: Europe/Warsaw
   # Bump this on every workflow change so the build log tells you which YAML ran.
-  WORKFLOW_REV: "2026-12-19-v5"
+  WORKFLOW_REV: "2026-12-19-v8"
   # ACK/GKI build variables used by the stock build (build.config.common/constants).
   # They keep the release string as *-android14-11 and match stock compiler flags.
   BRANCH: android14-6.1
@@ -90,7 +86,7 @@ jobs:
       - name: Free up disk space
         run: |
           echo "=== WORKFLOW_REV=$WORKFLOW_REV ==="
-          echo "profile=${{ inputs.tuning_profile }} sukisu=${{ inputs.enable_sukisu }} susfs=${{ inputs.enable_susfs }}"
+          echo "profile=${{ inputs.tuning_profile }} lto=${{ inputs.lto }} sukisu=${{ inputs.enable_sukisu }} susfs=${{ inputs.enable_susfs }}"
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
@@ -226,29 +222,38 @@ jobs:
           # (e.g. HZ=300) desynchronises all timeouts/jiffies conversions and
           # the device hangs at the boot logo.
           $C -e HZ_250 -d HZ_300 -d HZ_1000 --set-val HZ 250
-          # This workflow builds with a plain `make`, so keep the stock no-LTO
-          # setup; switching to ThinLTO changes code generation for no gain.
-          $C -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE
+          # LTO mode (compile-time optimization only; no battery effect).
+          # ThinLTO changes the codegen of the whole Image, so test it in an
+          # isolated build without root first. Full LTO is intentionally not
+          # offered: it is EXPERIMENTAL, needs huge RAM/time for the link and
+          # gives almost nothing over ThinLTO on this setup.
+          if [ "${{ inputs.lto }}" = "thin" ]; then
+            $C -d LTO_NONE -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+          else
+            $C -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE
+          fi
 
-          if [ "${{ inputs.tuning_profile }}" = "safe" ] || [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
+          if [ "${{ inputs.tuning_profile }}" = "safe" ] || [ "${{ inputs.tuning_profile }}" = "aggressive" ] || [ "${{ inputs.tuning_profile }}" = "battery" ]; then
             # ABI-neutral changes (do not affect vendor module compatibility)
             $C -e LRU_GEN -e LRU_GEN_ENABLED
             $C -e TCP_CONG_BBR -e DEFAULT_BBR --set-str DEFAULT_TCP_CONG bbr
           fi
 
-          if [ "${{ inputs.tuning_profile }}" = "aggressive" ]; then
-            # Perf-only, all ABI-neutral (no HZ/LTO/CFI/SCS changes).
-            # Each switch has a "keep" flag so a bootloop can be bisected
-            # without editing this file: keep exactly one feature ON.
-            if [ "${{ inputs.aggressive_keep_kasan }}" != "true" ]; then
-              $C -d KASAN -d KFENCE
-            fi
-            if [ "${{ inputs.aggressive_keep_init_on_alloc }}" != "true" ]; then
-              $C -d INIT_ON_ALLOC_DEFAULT_ON
-            fi
-            if [ "${{ inputs.aggressive_keep_debug_info }}" != "true" ]; then
-              $C -d DEBUG_INFO
-            fi
+          if [ "${{ inputs.tuning_profile }}" = "aggressive" ] || [ "${{ inputs.tuning_profile }}" = "battery" ]; then
+            # KASAN/KFENCE MUST stay enabled on degas: disabling them makes the
+            # kernel hang at the boot logo (verified with the A/B bisect).
+            # These two are the only safe wins:
+            $C -d INIT_ON_ALLOC_DEFAULT_ON
+            $C -d DEBUG_INFO
+            # fq is the qdisc BBR wants; stock defaults to fq_codel.
+            $C -e DEFAULT_FQ
+          fi
+
+          if [ "${{ inputs.tuning_profile }}" = "battery" ]; then
+            # Battery-oriented profile: same as aggressive plus power-efficient
+            # unbound workqueues. Slightly lower power draw at a tiny latency
+            # cost; runtime-only, does not touch module ABI.
+            $C -e WQ_POWER_EFFICIENT_DEFAULT
           fi
 
           make $MAKE_ARGS olddefconfig
@@ -256,11 +261,21 @@ jobs:
           # Hard guard: if any of these regress, the build stops instead of
           # producing a kernel that hangs on the boot logo.
           grep -q '^CONFIG_HZ_250=y' out/.config || { echo "::error::HZ is not 250"; exit 1; }
-          grep -q '^CONFIG_LTO_NONE=y' out/.config || { echo "::error::LTO is not disabled"; exit 1; }
+          grep -q '^CONFIG_LTO_CLANG_FULL=y' out/.config && { echo "::error::Full LTO is enabled unexpectedly"; exit 1; } || true
+          if [ "${{ inputs.lto }}" = "thin" ]; then
+            grep -q '^CONFIG_LTO_CLANG_THIN=y' out/.config || { echo "::error::ThinLTO requested but not enabled (HAS_LTO_CLANG deps failed)"; exit 1; }
+          else
+            grep -q '^CONFIG_LTO_NONE=y' out/.config || { echo "::error::LTO is not disabled"; exit 1; }
+            grep -q '^CONFIG_LTO_CLANG_THIN=y' out/.config && { echo "::error::ThinLTO is enabled unexpectedly"; exit 1; } || true
+          fi
           grep -q '^CONFIG_MODULE_SIG_PROTECT=y' out/.config && { echo "::error::MODULE_SIG_PROTECT is enabled"; exit 1; } || true
+          grep -q '^CONFIG_KASAN=y' out/.config || { echo "::error::KASAN must stay enabled on degas (bootlogo hang without it)"; exit 1; }
+          if [ "${{ inputs.tuning_profile }}" = "battery" ]; then
+            grep -q '^CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y' out/.config || { echo "::error::battery profile requested but WQ_POWER_EFFICIENT_DEFAULT is not enabled"; exit 1; }
+          fi
 
-          echo "=== GKI ABI guards (must show HZ_250, LTO_NONE, no MODULE_SIG_PROTECT) ==="
-          grep -E 'CONFIG_(HZ|HZ_[0-9]+|LTO_[A-Z_]+|MODULE_SIG)' out/.config || true
+          echo "=== GKI ABI guards (lto=${{ inputs.lto }}: must show HZ_250, matching LTO, no MODULE_SIG_PROTECT, KASAN on) ==="
+          grep -E 'CONFIG_(HZ|HZ_[0-9]+|LTO_[A-Z_]+|MODULE_SIG|KASAN)' out/.config || true
 
           echo "=== Differences vs. stock defconfig ==="
           diff <(grep -v '^#' ../config.base | sort) <(grep -v '^#' out/.config | sort) || true
