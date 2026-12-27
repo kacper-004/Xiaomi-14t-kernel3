@@ -2460,7 +2460,7 @@ index c929ad6b7..b1efab1c2 100644
  	/* return excess runtime on last dequeue */
  	return_cfs_rq_runtime(cfs_rq);
  
-@@ -4937,59 +5308,13 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+@@ -4937,64 +5308,13 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
  	if ((flags & (DEQUEUE_SAVE | DEQUEUE_MOVE)) != DEQUEUE_SAVE)
  		update_min_vruntime(cfs_rq);
  
@@ -2495,6 +2495,11 @@ index c929ad6b7..b1efab1c2 100644
 -	if (skip_preempt)
 -		return;
 -	if (delta_exec > ideal_runtime) {
+-		trace_android_vh_resched_curr_lazy(rq_of(cfs_rq), &skip_preempt);
+-
+-		if (skip_preempt)
+-			return;
+-
 -		resched_curr(rq_of(cfs_rq));
 -		/*
 -		 * The current task ran long enough, ensure it doesn't get
