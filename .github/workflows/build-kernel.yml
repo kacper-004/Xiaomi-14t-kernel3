@@ -60,6 +60,10 @@ on:
           - none
           - thin
         default: none
+      enable_bore:
+        description: "Apply BORE 5.1.0 scheduler (patches/bore-6.1-gki.patch). Test first with SukiSU/SUSFS off and lto=none"
+        type: boolean
+        default: false
       localversion:
         description: "Optional extra kernel suffix (default: Kacper-Ports-Kernel-4-Degas; stock KMI -android14-11 is appended automatically)"
         default: "-Kacper-Ports-Kernel-4-Degas"
@@ -70,7 +74,7 @@ env:
   SUBARCH: arm64
   TZ: Europe/Warsaw
   # Bump this on every workflow change so the build log tells you which YAML ran.
-  WORKFLOW_REV: "2026-12-19-v8"
+  WORKFLOW_REV: "2026-12-27-v9"
   # ACK/GKI build variables used by the stock build (build.config.common/constants).
   # They keep the release string as *-android14-11 and match stock compiler flags.
   BRANCH: android14-6.1
@@ -86,9 +90,14 @@ jobs:
       - name: Free up disk space
         run: |
           echo "=== WORKFLOW_REV=$WORKFLOW_REV ==="
-          echo "profile=${{ inputs.tuning_profile }} lto=${{ inputs.lto }} sukisu=${{ inputs.enable_sukisu }} susfs=${{ inputs.enable_susfs }}"
+          echo "bore=${{ inputs.enable_bore }} profile=${{ inputs.tuning_profile }} lto=${{ inputs.lto }} sukisu=${{ inputs.enable_sukisu }} susfs=${{ inputs.enable_susfs }}"
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
+
+      - name: Checkout this repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: repo
 
       - name: Install dependencies
         run: |
@@ -187,6 +196,13 @@ jobs:
             exit 1
           fi
 
+      - name: Apply BORE patch
+        if: ${{ inputs.enable_bore }}
+        working-directory: kernel
+        run: |
+          # patch exits non-zero on any rejected hunk, which stops the build
+          patch -p1 --no-backup-if-mismatch < ../repo/patches/bore-6.1-gki.patch
+
       - name: Configure kernel
         working-directory: kernel
         run: |
@@ -256,6 +272,10 @@ jobs:
             $C -e WQ_POWER_EFFICIENT_DEFAULT
           fi
 
+          if [ "${{ inputs.enable_bore }}" = "true" ]; then
+            $C -e SCHED_BORE
+          fi
+
           make $MAKE_ARGS olddefconfig
 
           # Hard guard: if any of these regress, the build stops instead of
@@ -274,6 +294,10 @@ jobs:
             grep -q '^CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y' out/.config || { echo "::error::battery profile requested but WQ_POWER_EFFICIENT_DEFAULT is not enabled"; exit 1; }
           fi
 
+          if [ "${{ inputs.enable_bore }}" = "true" ]; then
+            grep -q '^CONFIG_SCHED_BORE=y' out/.config || { echo "::error::BORE requested but not enabled"; exit 1; }
+            grep -q '^CONFIG_ANDROID_KABI_RESERVE=y' out/.config || { echo "::error::KABI reserve is off, BORE would change the layout"; exit 1; }
+          fi
           echo "=== GKI ABI guards (lto=${{ inputs.lto }}: must show HZ_250, matching LTO, no MODULE_SIG_PROTECT, KASAN on) ==="
           grep -E 'CONFIG_(HZ|HZ_[0-9]+|LTO_[A-Z_]+|MODULE_SIG|KASAN)' out/.config || true
 
@@ -335,3 +359,4 @@ jobs:
             kernel/out/arch/arm64/boot/Image
             kernel/out/.config
             build.log
+            
