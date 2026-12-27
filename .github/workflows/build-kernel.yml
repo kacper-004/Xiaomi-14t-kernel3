@@ -64,6 +64,10 @@ on:
         description: "Apply BORE 5.1.0 scheduler (patches/bore-6.1-gki.patch). Test first with SukiSU/SUSFS off and lto=none"
         type: boolean
         default: false
+      enable_eevdf:
+        description: "EXPERIMENTAL: replace CFS with EEVDF + BORE 7.0. Do NOT tick enable_bore at the same time"
+        type: boolean
+        default: false
       localversion:
         description: "Optional extra kernel suffix (default: Kacper-Ports-Kernel-4-Degas; stock KMI -android14-11 is appended automatically)"
         default: "-Kacper-Ports-Kernel-4-Degas"
@@ -203,6 +207,15 @@ jobs:
           # patch exits non-zero on any rejected hunk, which stops the build
           patch -p1 --no-backup-if-mismatch < ../repo/patches/bore-6.1-gki.patch
 
+      - name: Apply EEVDF + BORE patch
+        if: ${{ inputs.enable_eevdf }}
+        working-directory: kernel
+        run: |
+          if [ "${{ inputs.enable_bore }}" = "true" ]; then
+            echo "::error::Tick only one of enable_bore / enable_eevdf"; exit 1
+          fi
+          patch -p1 --no-backup-if-mismatch < ../repo/patches/eevdf-bore-6.1-gki.patch
+
       - name: Configure kernel
         working-directory: kernel
         run: |
@@ -273,6 +286,10 @@ jobs:
           fi
 
           if [ "${{ inputs.enable_bore }}" = "true" ]; then
+            $C -e SCHED_BORE
+          fi
+
+          if [ "${{ inputs.enable_eevdf }}" = "true" ]; then
             $C -e SCHED_BORE
           fi
 
@@ -359,4 +376,5 @@ jobs:
             kernel/out/arch/arm64/boot/Image
             kernel/out/.config
             build.log
+
             
